@@ -1,0 +1,7 @@
+model,position,starts,common_matches,naive_kept,dstretch_kept
+spark-4b,8,96007,5667,5346,5665
+spark-4b,9,96007,3488,3075,3488
+spark-4b,10,96007,2105,1765,2105
+spark-4b,11,96007,1263,1021,1263
+spark-4b,12,96007,753,566,753
+spark-4b,13,96007,409,299,409

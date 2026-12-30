@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dstretch"
+version = "0.1.0"
+description = "Training-free draft length extension for DeepSpec block diffusion drafters"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+paper = ["matplotlib>=3.8"]
+models = ["torch==2.9.1", "transformers==5.10.2", "datasets==4.8.5", "sentencepiece", "safetensors"]
+
+[tool.setuptools]
+packages = ["dstretch"]

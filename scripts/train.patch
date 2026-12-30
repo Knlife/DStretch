@@ -1,0 +1,734 @@
+diff --git a/config/dflash/dflash_qwen3_4b.py b/config/dflash/dflash_qwen3_4b.py
+index fff1d1041485ab5ac4cf29cd10b5b52b12964c8e..2bc4311313c66da9aab0d8861c12b16a3ffaccd3 100644
+--- a/config/dflash/dflash_qwen3_4b.py
++++ b/config/dflash/dflash_qwen3_4b.py
+@@ -45,10 +45,17 @@ train = dict(
+ logging = dict(
+     logging_steps=10,
+     checkpointing_steps=3000,
++    # Drop optimizer state from older checkpoints once a newer one is saved;
++    # their model weights stay for evaluation.
++    prune_old_training_state=False,
+ )
+ 
+ data = dict(
+     target_cache_path=None,
++    # Online target mode: set train_data_path (regenerated JSONL) instead of
++    # target_cache_path to compute target hidden states during training.
++    train_data_path=None,
++    min_loss_tokens=14,
+     chat_template="qwen",
+     max_length=4096,
+     num_workers=4,
+diff --git a/config/dspark/dspark_qwen3_4b.py b/config/dspark/dspark_qwen3_4b.py
+index c33fe02eb1a132070be2a4e0b3c0aac9341f76ab..08f405cd23ba86b07482309ee48341cf5e0dea9e 100644
+--- a/config/dspark/dspark_qwen3_4b.py
++++ b/config/dspark/dspark_qwen3_4b.py
+@@ -47,10 +47,17 @@ train = dict(
+ logging = dict(
+     logging_steps=10,
+     checkpointing_steps=3000,
++    # Drop optimizer state from older checkpoints once a newer one is saved;
++    # their model weights stay for evaluation.
++    prune_old_training_state=False,
+ )
+ 
+ data = dict(
+     target_cache_path=None,
++    # Online target mode: set train_data_path (regenerated JSONL) instead of
++    # target_cache_path to compute target hidden states during training.
++    train_data_path=None,
++    min_loss_tokens=14,
+     chat_template="qwen",
+     max_length=4096,
+     num_workers=4,
+diff --git a/deepspec/data/__init__.py b/deepspec/data/__init__.py
+index 722365b32fa16b85ca3ab28b4e835d9216d694ce..9066395961dd86917a89f5a4886efda2bcf70503 100644
+--- a/deepspec/data/__init__.py
++++ b/deepspec/data/__init__.py
+@@ -1,3 +1,9 @@
++from .conversation_dataset import (
++    DEFAULT_MIN_LOSS_TOKENS,
++    ConversationDataset,
++    OnlineConversationCollator,
++    build_conversation_dataset,
++)
+ from .parser import TEMPLATE_REGISTRY
+ from .target_cache_dataset import (
+     CacheCollator,
+@@ -7,9 +13,13 @@ from .target_cache_dataset import (
+ )
+ 
+ __all__ = [
++    "DEFAULT_MIN_LOSS_TOKENS",
+     "CacheCollator",
+     "CacheDataset",
+     "ConversationCollator",
++    "ConversationDataset",
++    "OnlineConversationCollator",
+     "TEMPLATE_REGISTRY",
++    "build_conversation_dataset",
+     "validate_train_cache",
+ ]
+diff --git a/deepspec/data/conversation_dataset.py b/deepspec/data/conversation_dataset.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d434f6aead52c0f17af17370a19a0b1bcf1e9dfd
+--- /dev/null
++++ b/deepspec/data/conversation_dataset.py
+@@ -0,0 +1,177 @@
++"""Training conversations for online target mode.
++
++Online mode trains straight from the regenerated JSONL: the trainer runs the
++target model on each batch instead of reading hidden states from a target
++cache. The dataset keeps the same conversations, in the same order, that
++prepare_target_cache.py would write, so both modes see identical samples.
++"""
++import hashlib
++import json
++import os
++import time
++
++import torch
++import torch.distributed as dist
++from torch.utils.data import DataLoader, Dataset, Subset
++
++from deepspec.data.jsonl_dataset import JsonLineDataset
++from deepspec.data.parser import preprocess_record
++from deepspec.data.target_cache_dataset import ConversationCollator
++from deepspec.utils import main_process_first, print_on_global_main
++from deepspec.utils.constant import CACHE_DIR
++
++# Conversations with fewer supervised tokens are dropped, as in the target cache.
++DEFAULT_MIN_LOSS_TOKENS = 14
++
++
++class ConversationDataset(Dataset):
++    def __init__(self, *, records: JsonLineDataset, valid_indices: torch.Tensor):
++        super().__init__()
++        self.records = records
++        self.valid_indices = valid_indices
++
++    def __len__(self):
++        return int(self.valid_indices.numel())
++
++    def __getitem__(self, index: int):
++        return self.records[int(self.valid_indices[index])]
++
++
++class OnlineConversationCollator(ConversationCollator):
++    """ConversationCollator that returns CacheCollator dtypes and never drops rows."""
++
++    def __call__(self, features):
++        batch = super().__call__(features)
++        assert batch is not None and batch["input_ids"].shape[0] == len(features), (
++            "Every ConversationDataset row must pass the loss-token filter."
++        )
++        batch["input_ids"] = batch["input_ids"].to(torch.int32)
++        batch["loss_mask"] = batch["loss_mask"].to(torch.uint8)
++        return batch
++
++
++class _TokenCounter:
++    """collate_fn returning [seq_len, loss_tokens] per record, as training parses it."""
++
++    def __init__(self, *, tokenizer, chat_template, max_length: int):
++        self.tokenizer = tokenizer
++        self.chat_template = chat_template
++        self.max_length = int(max_length)
++
++    def __call__(self, records):
++        counts = []
++        for record in records:
++            processed = preprocess_record(
++                record=record,
++                tokenizer=self.tokenizer,
++                chat_template=self.chat_template,
++                max_length=self.max_length,
++            )
++            counts.append(
++                [int(processed["input_ids"].numel()), int(processed["loss_mask"].sum())]
++            )
++        return torch.tensor(counts, dtype=torch.int32).view(-1, 2)
++
++
++def _token_counts_cache_path(*, records, tokenizer, chat_template, max_length):
++    key = {
++        "data": [
++            [os.path.abspath(path), os.stat(path).st_size, os.stat(path).st_mtime_ns]
++            for path in records.data_paths
++        ],
++        "tokenizer": str(tokenizer.name_or_path),
++        "chat_template": str(chat_template),
++        "max_length": int(max_length),
++    }
++    digest = hashlib.blake2b(
++        json.dumps(key, sort_keys=True).encode("utf-8"),
++        digest_size=16,
++    ).hexdigest()
++    return os.path.join(os.path.abspath(CACHE_DIR), f"conversation-tokens-{digest}.pt")
++
++
++def _count_tokens(*, records, tokenizer, chat_template, max_length, num_workers):
++    rank, world_size = dist.get_rank(), dist.get_world_size()
++    local_records = Subset(records, range(rank, len(records), world_size))
++    local_counts = torch.zeros((0, 2), dtype=torch.int32)
++    if len(local_records) > 0:
++        loader = DataLoader(
++            local_records,
++            batch_size=256,
++            num_workers=int(num_workers),
++            collate_fn=_TokenCounter(
++                tokenizer=tokenizer,
++                chat_template=chat_template,
++                max_length=max_length,
++            ),
++        )
++        local_counts = torch.cat(list(loader))
++    gathered = [None] * world_size
++    dist.all_gather_object(gathered, local_counts)
++    counts = torch.zeros((len(records), 2), dtype=torch.int32)
++    for source_rank, part in enumerate(gathered):
++        counts[source_rank::world_size] = part
++    return counts
++
++
++def build_conversation_dataset(
++    *,
++    data_paths,
++    tokenizer,
++    chat_template,
++    max_length: int,
++    min_loss_tokens: int,
++    num_workers: int,
++) -> ConversationDataset:
++    with main_process_first():
++        records = JsonLineDataset(data_paths=data_paths)
++    cache_path = _token_counts_cache_path(
++        records=records,
++        tokenizer=tokenizer,
++        chat_template=chat_template,
++        max_length=max_length,
++    )
++    payload = [None]
++    if dist.get_rank() == 0 and os.path.exists(cache_path):
++        payload[0] = torch.load(cache_path)
++    dist.broadcast_object_list(payload, src=0)
++    counts = payload[0]
++    if counts is None:
++        print_on_global_main(
++            f"Counting tokens for {len(records)} conversations (cached afterwards)..."
++        )
++        start = time.time()
++        counts = _count_tokens(
++            records=records,
++            tokenizer=tokenizer,
++            chat_template=chat_template,
++            max_length=max_length,
++            num_workers=num_workers,
++        )
++        if dist.get_rank() == 0:
++            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
++            tmp_path = f"{cache_path}.tmp-{os.getpid()}"
++            torch.save(counts, tmp_path)
++            os.replace(tmp_path, cache_path)
++        print_on_global_main(
++            f"Counted tokens in {time.time() - start:.0f}s -> {cache_path}"
++        )
++    # Workers reopen the files; an open mmap cannot be pickled into them.
++    records.close()
++
++    valid_indices = torch.nonzero(counts[:, 1] >= int(min_loss_tokens)).squeeze(1)
++    kept_tokens = counts[valid_indices, 0].to(torch.int64)
++    print_on_global_main(
++        f"Online target mode: kept {valid_indices.numel()}/{len(records)} conversations "
++        f"(min_loss_tokens={min_loss_tokens}), {int(kept_tokens.sum())} tokens, "
++        f"mean {kept_tokens.float().mean().item():.1f} per conversation."
++    )
++    return ConversationDataset(records=records, valid_indices=valid_indices)
++
++
++__all__ = [
++    "DEFAULT_MIN_LOSS_TOKENS",
++    "ConversationDataset",
++    "OnlineConversationCollator",
++    "build_conversation_dataset",
++]
+diff --git a/deepspec/data/target_forward.py b/deepspec/data/target_forward.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..34470fab65994c29e1c4e8972370a27acf3899c4
+--- /dev/null
++++ b/deepspec/data/target_forward.py
+@@ -0,0 +1,109 @@
++from dataclasses import dataclass
++
++import torch
++from transformers import AutoModel
++
++
++@dataclass(frozen=True)
++class TargetForwardResult:
++    target_hidden_states: torch.Tensor
++    target_last_hidden_states: torch.Tensor
++
++
++def load_target_model(target_model_name_or_path: str, *, device):
++    return AutoModel.from_pretrained(
++        target_model_name_or_path,
++        dtype=torch.bfloat16,
++        attn_implementation="sdpa",
++    ).to(device=device).eval()
++
++
++def get_target_backbone(target_model):
++    model_type = str(target_model.config.model_type)
++    if model_type in ("gemma4", "gemma4_unified"):
++        if hasattr(target_model, "language_model"):
++            return target_model.language_model
++        if hasattr(target_model, "model") and hasattr(target_model.model, "language_model"):
++            return target_model.model.language_model
++        assert False, "Gemma4 target model must expose a text language_model."
++    return getattr(target_model, "model", target_model)
++
++
++def get_target_hidden_size(target_model) -> int:
++    model_type = str(target_model.config.model_type)
++    if model_type in ("gemma4", "gemma4_unified"):
++        return int(target_model.config.text_config.hidden_size)
++    return int(target_model.config.hidden_size)
++
++
++def _get_hook_tensor(output):
++    if isinstance(output, torch.Tensor):
++        return output
++    if isinstance(output, (tuple, list)) and output:
++        first = output[0]
++        if isinstance(first, torch.Tensor):
++            return first
++    raise TypeError(f"Unsupported target hook output type: {type(output)!r}")
++
++
++def run_target_forward_with_hooks(
++    *,
++    target_model,
++    input_ids: torch.Tensor,
++    attention_mask: torch.Tensor,
++    target_layer_ids,
++):
++    backbone = get_target_backbone(target_model)
++    layer_modules = backbone.layers
++    target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
++    captured_hidden_states = {}
++    handles = []
++
++    def capture_layer(layer_id: int):
++        def hook(_module, _inputs, output):
++            captured_hidden_states[layer_id] = _get_hook_tensor(output).detach()
++
++        return hook
++
++    try:
++        if -1 in target_layer_ids:
++            handles.append(
++                backbone.embed_tokens.register_forward_hook(capture_layer(-1))
++            )
++        for layer_id in target_layer_ids:
++            if layer_id < 0:
++                continue
++            handles.append(
++                layer_modules[layer_id].register_forward_hook(capture_layer(layer_id))
++            )
++
++        with torch.no_grad():
++            target_output = target_model(
++                input_ids=input_ids,
++                attention_mask=attention_mask,
++                output_hidden_states=False,
++                use_cache=False,
++            )
++            target_last_hidden_states = target_output.last_hidden_state.detach()
++            target_hidden_states = torch.cat(
++                [captured_hidden_states[layer_id] for layer_id in target_layer_ids],
++                dim=-1,
++            )
++    finally:
++        for handle in handles:
++            handle.remove()
++        captured_hidden_states.clear()
++
++    return TargetForwardResult(
++        target_hidden_states=target_hidden_states,
++        target_last_hidden_states=target_last_hidden_states,
++    )
++
++
++__all__ = [
++    "TargetForwardResult",
++    "get_target_backbone",
++    "get_target_hidden_size",
++    "load_target_model",
++    "run_target_forward_with_hooks",
++]
+diff --git a/deepspec/eval/dspark/draft_ops.py b/deepspec/eval/dspark/draft_ops.py
+index 753a56d914a5c00c74dbf318adf66e6a2cb23ea6..6362291701e5e5e70a32597bf94fa44218808cab 100644
+--- a/deepspec/eval/dspark/draft_ops.py
++++ b/deepspec/eval/dspark/draft_ops.py
+@@ -7,6 +7,7 @@ from transformers import DynamicCache
+ 
+ from deepspec.eval.base_evaluator import DraftProposal
+ from deepspec.utils.sampling import logits_to_probs
++from deepspec.modeling.dspark.common import create_dspark_decode_attention_mask
+ from deepspec.modeling.dspark.gemma4 import Gemma4DSparkModel
+ from deepspec.modeling.dspark.qwen3 import Qwen3DSparkModel
+ 
+@@ -32,11 +33,18 @@ def forward_dspark_draft_block(
+     draft_position_ids = position_ids[
+         :, past_key_values_draft.get_seq_length() : start + block_size
+     ]
++    attention_mask = None
++    if model.block_causal:
++        attention_mask = create_dspark_decode_attention_mask(
++            q_len=draft_input_ids.size(1),
++            kv_len=start + block_size,
++            device=draft_input_ids.device,
++        )
+     block_hidden = model._forward_backbone(
+         target_hidden_states=target_hidden_states,
+         noise_embedding=model.embed_tokens(draft_input_ids),
+         position_ids=draft_position_ids,
+-        attention_mask=None,
++        attention_mask=attention_mask,
+         past_key_values=past_key_values_draft,
+         use_cache=True,
+         is_causal=False,
+diff --git a/deepspec/modeling/dspark/common.py b/deepspec/modeling/dspark/common.py
+index 76d908a4b54e09f3384b6a78f2c18a4b36f59f98..9bb3efc6f0da2fdaba679050a27cd7bf6767da4a 100644
+--- a/deepspec/modeling/dspark/common.py
++++ b/deepspec/modeling/dspark/common.py
+@@ -82,6 +82,7 @@ def create_dspark_attention_mask(
+     seq_len: int,
+     block_size: int,
+     device: torch.device,
++    block_causal: bool = False,
+ ):
+     def dspark_mask_mod(b, h, q_idx, kv_idx):
+         del h
+@@ -92,6 +93,9 @@ def create_dspark_attention_mask(
+         is_draft = kv_idx >= seq_len
+         kv_block_id = (kv_idx - seq_len) // block_size
+         mask_draft = is_draft & (q_block_id == kv_block_id)
++        if block_causal:
++            # WeDLM-style intra-block causality: slot i sees block slots <= i.
++            mask_draft = mask_draft & (kv_idx - seq_len <= q_idx)
+         is_valid_block = block_keep_mask[b, q_block_id]
+         return (mask_context | mask_draft) & is_valid_block
+ 
+@@ -106,6 +110,22 @@ def create_dspark_attention_mask(
+     )
+ 
+ 
++def create_dspark_decode_attention_mask(
++    *,
++    q_len: int,
++    kv_len: int,
++    device: torch.device,
++) -> torch.Tensor:
++    """Block-causal SDPA mask for one draft block decoded against a KV cache.
++
++    The block occupies the last ``q_len`` key slots, so this is a causal mask
++    aligned to the bottom-right corner: every query sees all context keys and
++    the block slots up to its own position. ``True`` means attend.
++    """
++    mask = torch.ones(q_len, kv_len, dtype=torch.bool, device=device)
++    return mask.tril(diagonal=kv_len - q_len)[None, None]
++
++
+ def build_anchor_candidate_mask(
+     *,
+     seq_len: int,
+@@ -300,6 +320,7 @@ __all__ = [
+     "extract_context_feature",
+     "validate_target_layer_ids",
+     "create_dspark_attention_mask",
++    "create_dspark_decode_attention_mask",
+     "build_anchor_candidate_mask",
+     "sample_anchor_positions",
+     "build_eval_mask",
+diff --git a/deepspec/modeling/dspark/gemma4/config.py b/deepspec/modeling/dspark/gemma4/config.py
+index 3c10f166d6c3db668c7b2f148633ca6d02d739fd..e2ed2f850da35e15592a51a5b3392f343c4ad9c8 100644
+--- a/deepspec/modeling/dspark/gemma4/config.py
++++ b/deepspec/modeling/dspark/gemma4/config.py
+@@ -91,6 +91,7 @@ def build_draft_config(target_config, model_args):
+     draft_config.mask_token_id = int(model_args.mask_token_id)
+     draft_config.target_layer_ids = target_layer_ids
+     draft_config.num_anchors = int(model_args.num_anchors)
++    draft_config.block_causal = bool(model_args.get("block_causal", False))
+     draft_config.enable_confidence_head = enable_confidence_head
+     if enable_confidence_head:
+         draft_config.confidence_head_with_markov = bool(
+diff --git a/deepspec/modeling/dspark/gemma4/modeling.py b/deepspec/modeling/dspark/gemma4/modeling.py
+index c8d70c311b84af4b0cbf2b3c55c8595ffab166b7..dc1fb545e828226e42b3aab1b824d2d997f84b1e 100644
+--- a/deepspec/modeling/dspark/gemma4/modeling.py
++++ b/deepspec/modeling/dspark/gemma4/modeling.py
+@@ -299,6 +299,7 @@ class Gemma4DSparkModel(Gemma4PreTrainedModel):
+         self.block_size = int(config.block_size)
+         self.mask_token_id = config.mask_token_id
+         self.num_anchors = int(config.num_anchors)
++        self.block_causal = bool(getattr(config, "block_causal", False))
+ 
+         self.markov_head = build_markov_head(config)
+ 
+@@ -483,6 +484,7 @@ class Gemma4DSparkModel(Gemma4PreTrainedModel):
+             seq_len=seq_len,
+             block_size=self.block_size,
+             device=device,
++            block_causal=self.block_causal,
+         )
+         output_hidden = self._forward_backbone(
+             position_ids=full_position_ids,
+diff --git a/deepspec/modeling/dspark/qwen3/config.py b/deepspec/modeling/dspark/qwen3/config.py
+index ae71facc864604d142fd7ab08e3b94a6ec8e3b77..b49b7d5f9af1fb61a457052e9e396ffd30fc95cf 100644
+--- a/deepspec/modeling/dspark/qwen3/config.py
++++ b/deepspec/modeling/dspark/qwen3/config.py
+@@ -45,6 +45,7 @@ def build_draft_config(
+     draft_config.mask_token_id = int(model_args.mask_token_id)
+     draft_config.target_layer_ids = target_layer_ids
+     draft_config.num_anchors = int(model_args.num_anchors)
++    draft_config.block_causal = bool(model_args.get("block_causal", False))
+     draft_config.enable_confidence_head = enable_confidence_head
+     if enable_confidence_head:
+         draft_config.confidence_head_with_markov = bool(
+diff --git a/deepspec/modeling/dspark/qwen3/modeling.py b/deepspec/modeling/dspark/qwen3/modeling.py
+index 24d44416f88e6215d7c7a9811f60ca65d883b62f..b209eb6a5b3363712678464fac41edd81ea39dec 100644
+--- a/deepspec/modeling/dspark/qwen3/modeling.py
++++ b/deepspec/modeling/dspark/qwen3/modeling.py
+@@ -247,6 +247,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
+         self.block_size = int(config.block_size)
+         self.mask_token_id = config.mask_token_id
+         self.num_anchors = int(config.num_anchors)
++        self.block_causal = bool(getattr(config, "block_causal", False))
+ 
+         # Markov head.
+         self.markov_head = build_markov_head(config)
+@@ -418,6 +419,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
+             seq_len=seq_len,
+             block_size=self.block_size,
+             device=device,
++            block_causal=self.block_causal,
+         )
+         output_hidden = self._forward_backbone(
+             position_ids=full_position_ids,
+diff --git a/deepspec/trainer/base_trainer.py b/deepspec/trainer/base_trainer.py
+index d5b7c61881f7e261c5540b2d547311cc4bfef975..0775ba3ba9ac0b7623625bdf181302ef5943006f 100644
+--- a/deepspec/trainer/base_trainer.py
++++ b/deepspec/trainer/base_trainer.py
+@@ -10,7 +10,18 @@ from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
+ from torch.utils.data import DataLoader
+ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+ 
+-from deepspec.data import CacheDataset, validate_train_cache
++from deepspec.data import (
++    DEFAULT_MIN_LOSS_TOKENS,
++    CacheDataset,
++    OnlineConversationCollator,
++    build_conversation_dataset,
++    validate_train_cache,
++)
++from deepspec.data.target_forward import (
++    get_target_hidden_size,
++    load_target_model,
++    run_target_forward_with_hooks,
++)
+ from deepspec.data.cuda_prefetcher import CUDAPrefetcher
+ from deepspec.utils import (
+     BF16Optimizer,
+@@ -187,12 +198,28 @@ class BaseTrainer:
+             self.model = torch.compile(self.model, dynamic=True)
+         self.model = self._wrap_with_fsdp(self.model)
+ 
+-        self.train_dataset = CacheDataset(cache_dir=self.args.data.target_cache_path)
+-        validate_train_cache(
+-            train_dataset=self.train_dataset,
+-            draft_model=self.draft_model,
+-            target_model_name_or_path=self.args.model.target_model_name_or_path,
+-        )
++        # Online target mode runs the target model on each batch instead of
++        # reading its hidden states from a prepared target cache.
++        self.target_model = None
++        if self.args.data.get("train_data_path") is None:
++            self.train_dataset = CacheDataset(cache_dir=self.args.data.target_cache_path)
++            validate_train_cache(
++                train_dataset=self.train_dataset,
++                draft_model=self.draft_model,
++                target_model_name_or_path=self.args.model.target_model_name_or_path,
++            )
++        else:
++            assert self.args.data.get("target_cache_path") is None, (
++                "Set either data.target_cache_path or data.train_data_path, not both."
++            )
++            self.train_dataset = self._build_online_dataset()
++            self.target_model = load_target_model(
++                self.args.model.target_model_name_or_path,
++                device=self.device,
++            )
++            assert get_target_hidden_size(self.target_model) == int(
++                self.draft_model.config.hidden_size
++            ), "Target model hidden_size does not match the draft model."
+ 
+         (
+             self.gradient_accumulation_steps,
+@@ -239,6 +266,8 @@ class BaseTrainer:
+ 
+     def info_board(self):
+         print_on_local_main("***** Running training *****")
++        target_source = "cache" if self.target_model is None else "online"
++        print_on_local_main(f"  Target hidden states = {target_source}")
+         print_on_local_main(f"  Train dataset size = {len(self.train_dataset)}")
+         print_on_local_main(f"  Num train epochs = {self.args.train.num_train_epochs}")
+         print_on_local_main(f"  Samples per epoch = {self.samples_per_epoch}")
+@@ -284,6 +313,46 @@ class BaseTrainer:
+     def _build_draft_model(self, *, target_config, model_args):
+         raise NotImplementedError
+ 
++    def _min_loss_tokens(self):
++        return int(self.args.data.get("min_loss_tokens", DEFAULT_MIN_LOSS_TOKENS))
++
++    def _build_online_dataset(self):
++        data_paths = self.args.data.train_data_path
++        if isinstance(data_paths, str):
++            data_paths = [data_paths]
++        return build_conversation_dataset(
++            data_paths=list(data_paths),
++            tokenizer=self.tokenizer,
++            chat_template=self.args.data.chat_template,
++            max_length=int(self.args.data.max_length),
++            min_loss_tokens=self._min_loss_tokens(),
++            num_workers=int(self.args.data.num_workers),
++        )
++
++    def _build_collator(self):
++        if self.target_model is None:
++            return self.data_collator_cls()
++        return OnlineConversationCollator(
++            tokenizer=self.tokenizer,
++            chat_template=self.args.data.chat_template,
++            max_length=int(self.args.data.max_length),
++            min_loss_tokens=self._min_loss_tokens(),
++        )
++
++    @torch.no_grad()
++    def _add_online_target_states(self, batch):
++        result = run_target_forward_with_hooks(
++            target_model=self.target_model,
++            input_ids=batch["input_ids"],
++            attention_mask=batch["attention_mask"],
++            target_layer_ids=self.draft_model.target_layer_ids,
++        )
++        # Match CacheCollator, which zero-pads hidden states past each sample.
++        keep = batch["attention_mask"].unsqueeze(-1).to(result.target_hidden_states.dtype)
++        batch["target_hidden_states"] = result.target_hidden_states * keep
++        batch["target_last_hidden_states"] = result.target_last_hidden_states * keep
++        return batch
++
+     def _wrap_with_fsdp(self, model):
+         fsdp_kwargs = _build_fsdp_kwargs(
+             sharding_strategy_name=self.args.train.sharding_strategy,
+@@ -305,7 +374,7 @@ class BaseTrainer:
+             self.train_dataset,
+             batch_size=int(self.args.train.local_batch_size),
+             sampler=sampler,
+-            collate_fn=self.data_collator_cls(),
++            collate_fn=self._build_collator(),
+             num_workers=int(self.args.data.num_workers),
+             pin_memory=True,
+             drop_last=True,
+@@ -328,6 +397,9 @@ class BaseTrainer:
+             global_rank=self.global_rank,
+             world_size=self.world_size,
+             local_batch_size=int(self.args.train.local_batch_size),
++            prune_old_training_state=bool(
++                self.args.logging.get("prune_old_training_state", False)
++            ),
+         )
+ 
+     def save_and_eval_checkpoint(self):
+@@ -371,6 +443,8 @@ class BaseTrainer:
+ 
+         with self.suspend_controller.monitoring():
+             for batch in prefetcher:
++                if self.target_model is not None:
++                    batch = self._add_online_target_states(batch)
+                 should_sync = (
+                     (self.next_micro_step + 1) % self.gradient_accumulation_steps == 0
+                 )
+diff --git a/deepspec/trainer/ckpt_manager.py b/deepspec/trainer/ckpt_manager.py
+index 6b99f65a6b729e128f657cb0f9edec45d26a1110..b93ce945db7234ee98ce71aa6b187d52d0829460 100644
+--- a/deepspec/trainer/ckpt_manager.py
++++ b/deepspec/trainer/ckpt_manager.py
+@@ -145,6 +145,7 @@ def save_checkpoint(
+     global_rank: int,
+     world_size: int,
+     local_batch_size: int,
++    prune_old_training_state: bool = False,
+ ) -> str:
+     assert next_micro_step % gradient_accumulation_steps == 0, (
+         "next_micro_step must be aligned with gradient_accumulation_steps at "
+@@ -181,10 +182,34 @@ def save_checkpoint(
+             os.path.join(checkpoint_dir_root, "step_latest"),
+         )
+         print_on_global_main(f"Saved checkpoint to {checkpoint_dir}")
++        if prune_old_training_state:
++            _prune_old_training_state(
++                checkpoint_dir_root=checkpoint_dir_root,
++                keep_checkpoint_dir=checkpoint_dir,
++            )
+     dist.barrier()
+     return checkpoint_dir
+ 
+ 
++def _prune_old_training_state(*, checkpoint_dir_root: str, keep_checkpoint_dir: str):
++    # Resume only needs the optimizer state of step_latest; older checkpoints
++    # keep their model weights for evaluation.
++    keep = os.path.realpath(keep_checkpoint_dir)
++    for name in sorted(os.listdir(checkpoint_dir_root)):
++        path = os.path.join(checkpoint_dir_root, name)
++        if not name.startswith("step_") or os.path.islink(path) or not os.path.isdir(path):
++            continue
++        if os.path.realpath(path) == keep:
++            continue
++        removed = 0
++        for file_name in os.listdir(path):
++            if file_name.startswith("training_state.rank") and file_name.endswith(".pt"):
++                os.remove(os.path.join(path, file_name))
++                removed += 1
++        if removed:
++            print_on_global_main(f"Pruned optimizer state ({removed} files) from {path}")
++
++
+ def _rank_training_state_path(checkpoint_dir: str, global_rank: int) -> str:
+     return os.path.join(
+         checkpoint_dir,
+diff --git a/deepspec/utils/constant/public.py b/deepspec/utils/constant/public.py
+index a57ea33a66410502b25bbfbeef625f6bb9459726..9a72805914d49e982a0142752499cd7ed2378f0b 100644
+--- a/deepspec/utils/constant/public.py
++++ b/deepspec/utils/constant/public.py
+@@ -1,15 +1,15 @@
+ import os
+ 
+ ## cache dir
+-CACHE_DIR = os.path.expanduser("~/.cache/deepspec")
++CACHE_DIR = os.path.expanduser(os.environ.get("DEEPSPEC_CACHE_DIR", "~/.cache/deepspec"))
+ 
+ ## model_name_or_path
+ QWEN_3_4B = "Qwen/Qwen3-4B"
+ QWEN_3_8B = "Qwen/Qwen3-8B"
+ QWEN_3_14B = "Qwen/Qwen3-14B"
+ GEMMA_4_12B = "google/gemma-4-12B-it"
+-BASE_TB_DIR = os.path.expanduser("~/tensorboard")
+-BASE_CKPT_DIR = os.path.expanduser("~/checkpoints")
++BASE_TB_DIR = os.path.expanduser(os.environ.get("DEEPSPEC_TB_DIR", "~/tensorboard"))
++BASE_CKPT_DIR = os.path.expanduser(os.environ.get("DEEPSPEC_CKPT_DIR", "~/checkpoints"))
+ 
+ ## auto eval
+-auto_eval_command = None
+\ No newline at end of file
++auto_eval_command = None
